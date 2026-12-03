@@ -102,9 +102,7 @@ export function ExpenseRow({ expense }) {
       <span className={styles.amounts}>
         <span className={`${styles.amount} tabular-nums`}>{formatMoney(amountUsd)}</span>
         {isForeign && (
-          <span className={`${styles.secondary} tabular-nums`}>
-            ≈ {formatMoney(amountUsd)} · {formatMoney(amount, currency)}
-          </span>
+          <span className={`${styles.secondary} tabular-nums`}>{formatMoney(amount, currency)}</span>
         )}
       </span>
     </Link>

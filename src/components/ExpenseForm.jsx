@@ -282,7 +282,7 @@ function UsdPreview({ id, amount, currency, rate }) {
   if (currency === BASE_CURRENCY) return null;
   return (
     <p id={id} className={`${styles.preview} tabular-nums`}>
-      ≈ {formatMoney(convertToUsd(amount || 0, rate))} USD
+      ≈ {formatMoney(convertToUsd(Number(amount) || 0, rate))} USD
     </p>
   );
 }

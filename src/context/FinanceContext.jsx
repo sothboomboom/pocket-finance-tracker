@@ -1,6 +1,7 @@
 // All the app's data in one place: categories, expenses and the last currency used.
 // Saved in localStorage, so it's still there after the browser closes.
 import { useEffect, useMemo, useState } from 'react';
+import { isValid, parseISO } from 'date-fns';
 import { FinanceContext } from './useFinance.js';
 import { emptyData, sampleData, FALLBACK_CATEGORY_NAME } from '../data/sampleData.js';
 import { CATEGORY_ICON_OPTIONS, CATEGORY_NAME_MAX_LENGTH, NOTE_MAX_LENGTH } from '../data/categories.js';
@@ -11,16 +12,60 @@ import { convertToUsd } from '../utils/money.js';
 const DATA_KEY = 'pocket:data:v1';
 const CURRENCY_KEY = 'pocket:lastCurrency';
 
+const isFallback = (category) => category.name === FALLBACK_CATEGORY_NAME;
+
 // Load and save
 function loadData() {
   try {
     const saved = JSON.parse(localStorage.getItem(DATA_KEY));
-    if (Array.isArray(saved?.categories) && Array.isArray(saved?.expenses)) return saved;
+    if (Array.isArray(saved?.categories) && Array.isArray(saved?.expenses)) return cleanData(saved);
   } catch {
     // Blocked storage or broken JSON: start empty.
   }
   return emptyData();
 }
+
+function cleanData(saved) {
+  const categories = saved.categories.filter((c) => Number.isInteger(c?.id) && typeof c.name === 'string');
+
+  // "Other" must exist: deleting a category moves its expenses there.
+  let fallback = categories.find(isFallback);
+  if (!fallback) {
+    fallback = { id: biggestId(categories) + 1, name: FALLBACK_CATEGORY_NAME, icon: 'Sparkles' };
+    categories.push(fallback);
+  }
+
+  // Drop broken expenses; move ones whose category is gone to "Other".
+  const expenses = saved.expenses
+    .filter(isValidExpense)
+    .map((e) => (categories.some((c) => c.id === e.categoryId) ? e : { ...e, categoryId: fallback.id }));
+
+  // New ids must be bigger than every id already used.
+  return {
+    categories,
+    expenses,
+    nextCategoryId: Math.max(Number(saved.nextCategoryId) || 0, biggestId(categories) + 1),
+    nextExpenseId: Math.max(Number(saved.nextExpenseId) || 0, biggestId(expenses) + 1),
+  };
+}
+
+function isValidExpense(e) {
+  return (
+    Number.isInteger(e?.id) &&
+    typeof e.amount === 'number' &&
+    e.amount > 0 &&
+    e.rateToUsd > 0 &&
+    typeof e.amountUsd === 'number' &&
+    Boolean(CURRENCIES[e.currency]) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(e.spentAt) &&
+    isValid(parseISO(e.spentAt)) &&
+    !Number.isNaN(Date.parse(e.createdAt)) &&
+    !Number.isNaN(Date.parse(e.updatedAt)) &&
+    (e.note === null || typeof e.note === 'string')
+  );
+}
+
+const biggestId = (items) => Math.max(0, ...items.map((item) => item.id));
 
 function loadCurrency() {
   try {
@@ -88,8 +133,6 @@ function checkCategory(values, categories, ownId = null) {
   return { name, icon: values.icon };
 }
 
-const isFallback = (category) => category.name === FALLBACK_CATEGORY_NAME;
-
 // Newest first; ties broken by time recorded, then id, so the order never jumps.
 function newestFirst(a, b) {
   return b.spentAt.localeCompare(a.spentAt) || b.createdAt.localeCompare(a.createdAt) || b.id - a.id;
@@ -101,6 +144,15 @@ export function FinanceProvider({ children }) {
   const [lastCurrency, setLastCurrencyState] = useState(loadCurrency);
 
   useEffect(() => saveItem(DATA_KEY, JSON.stringify(data)), [data]);
+
+  // Load the data again when another tab saves it.
+  useEffect(() => {
+    function handleStorage(event) {
+      if (event.key === DATA_KEY) setData(loadData());
+    }
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
 
   // Each category with how many expenses use it. "Other" always goes last.
   const categories = useMemo(
@@ -147,43 +199,45 @@ export function FinanceProvider({ children }) {
     const clean = checkExpense(values, data.categories);
     const rateToUsd = RATES_TO_USD[clean.currency];
     const now = new Date().toISOString();
-    const expense = {
-      id: data.nextExpenseId,
-      ...clean,
-      rateToUsd,
-      amountUsd: convertToUsd(clean.amount, rateToUsd),
-      createdAt: now,
-      updatedAt: now,
-    };
-    setData({ ...data, expenses: [...data.expenses, expense], nextExpenseId: data.nextExpenseId + 1 });
+    setData((prev) => {
+      const expense = {
+        id: prev.nextExpenseId,
+        ...clean,
+        rateToUsd,
+        amountUsd: convertToUsd(clean.amount, rateToUsd),
+        createdAt: now,
+        updatedAt: now,
+      };
+      return { ...prev, expenses: [...prev.expenses, expense], nextExpenseId: prev.nextExpenseId + 1 };
+    });
   }
 
   function updateExpense(id, values) {
     const clean = checkExpense(values, data.categories);
-    const expenses = data.expenses.map((expense) => {
-      if (expense.id !== Number(id)) return expense;
-      // Keep the saved rate unless the currency changed, so editing a note never changes past totals.
-      const rateToUsd = expense.currency === clean.currency ? expense.rateToUsd : RATES_TO_USD[clean.currency];
-      return {
-        ...expense,
-        ...clean,
-        rateToUsd,
-        amountUsd: convertToUsd(clean.amount, rateToUsd),
-        updatedAt: new Date().toISOString(),
-      };
-    });
-    setData({ ...data, expenses });
+    const now = new Date().toISOString();
+    setData((prev) => ({
+      ...prev,
+      expenses: prev.expenses.map((expense) => {
+        if (expense.id !== Number(id)) return expense;
+        // Keep the saved rate unless the currency changed, so editing a note never changes past totals.
+        const rateToUsd = expense.currency === clean.currency ? expense.rateToUsd : RATES_TO_USD[clean.currency];
+        return { ...expense, ...clean, rateToUsd, amountUsd: convertToUsd(clean.amount, rateToUsd), updatedAt: now };
+      }),
+    }));
   }
 
   function deleteExpense(id) {
-    setData({ ...data, expenses: data.expenses.filter((e) => e.id !== Number(id)) });
+    setData((prev) => ({ ...prev, expenses: prev.expenses.filter((e) => e.id !== Number(id)) }));
   }
 
   // Changing categories
   function createCategory(values) {
     const clean = checkCategory(values, data.categories);
-    const category = { id: data.nextCategoryId, ...clean };
-    setData({ ...data, categories: [...data.categories, category], nextCategoryId: data.nextCategoryId + 1 });
+    setData((prev) => ({
+      ...prev,
+      categories: [...prev.categories, { id: prev.nextCategoryId, ...clean }],
+      nextCategoryId: prev.nextCategoryId + 1,
+    }));
   }
 
   function updateCategory(id, values) {
@@ -192,18 +246,23 @@ export function FinanceProvider({ children }) {
     if (isFallback(category) && clean.name !== FALLBACK_CATEGORY_NAME) {
       throw formError({ name: `"${FALLBACK_CATEGORY_NAME}" can't be renamed. Other categories move their expenses here.` });
     }
-    setData({ ...data, categories: data.categories.map((c) => (c.id === id ? { ...c, ...clean } : c)) });
+    setData((prev) => ({
+      ...prev,
+      categories: prev.categories.map((c) => (c.id === id ? { ...c, ...clean } : c)),
+    }));
   }
 
   /** Moves the category's expenses to "Other", then deletes it. */
   function deleteCategory(id) {
     const category = data.categories.find((c) => c.id === id);
     if (isFallback(category)) throw new Error(`"${FALLBACK_CATEGORY_NAME}" can't be deleted.`);
-    const fallback = data.categories.find(isFallback);
-    setData({
-      ...data,
-      categories: data.categories.filter((c) => c.id !== id),
-      expenses: data.expenses.map((e) => (e.categoryId === id ? { ...e, categoryId: fallback.id } : e)),
+    setData((prev) => {
+      const fallback = prev.categories.find(isFallback);
+      return {
+        ...prev,
+        categories: prev.categories.filter((c) => c.id !== id),
+        expenses: prev.expenses.map((e) => (e.categoryId === id ? { ...e, categoryId: fallback.id } : e)),
+      };
     });
   }
 
